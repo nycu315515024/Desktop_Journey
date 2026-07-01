@@ -1,0 +1,11 @@
+{
+    "ok":  true,
+    "run_dir":  "C:\\Users\\user\\ForMe\\SideProject\\Desktop_Journey_codex\\desktop_pet\\runs\\gemini",
+    "spritesheet":  "C:\\Users\\user\\ForMe\\SideProject\\Desktop_Journey_codex\\desktop_pet\\runs\\gemini\\final\\spritesheet.webp",
+    "validation":  "C:\\Users\\user\\ForMe\\SideProject\\Desktop_Journey_codex\\desktop_pet\\runs\\gemini\\final\\validation.json",
+    "contact_sheet":  "C:\\Users\\user\\ForMe\\SideProject\\Desktop_Journey_codex\\desktop_pet\\runs\\gemini\\qa\\contact-sheet.png",
+    "review":  "C:\\Users\\user\\ForMe\\SideProject\\Desktop_Journey_codex\\desktop_pet\\runs\\gemini\\qa\\review.json",
+    "package":  "C:\\Users\\user\\.codex\\pets\\gemini",
+    "repair_note":  "Inserted the user-selected walking strip as running-right and mirrored it framewise into running-left.",
+    "selected_walking_source":  "C:\\Users\\user\\.codex\\generated_images\\019f1b5e-4cfd-7db1-9a61-df587818c7bb\\ig_041199f1968766c1016a4489e74a4c8191b0cdad1098cf3ce8.png"
+}
