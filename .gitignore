@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 .env
 .env.*
+desktop_pet/runs/
+assets/*preview.gif
+assets/pixel_guy_001/
