@@ -15,10 +15,10 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from desktop_pet.assets import ensure_required_assets
+from desktop_pet.assets import PET_SPRITE_FILE, TILE_RECTS, TILES_ATLAS_FILE, ensure_required_assets
 from desktop_pet.pet import PetState
 from desktop_pet.pomodoro import PomodoroTimer
-from desktop_pet.scenes import SCENES, SceneCycle
+from desktop_pet.scenes import SCENES_BY_KEY, STRIP_TEMPLATES_BY_ID, Scene, SceneCycle
 from desktop_pet.settings import (
     APP_NAME,
     ASSET_DIR,
@@ -32,18 +32,41 @@ from desktop_pet.taskbar import get_taskbar_info
 from desktop_pet.weather import WeatherParticles
 
 
-TILE_DRAW_SIZE = 8
 GROUND_TILE_LAYERS = 2
+TILE_DRAW_SIZE = 8
+DECOR_DRAW_HEIGHT = GROUND_TILE_LAYERS * TILE_DRAW_SIZE
 SCENE_SCROLL_PX_PER_SEC = 24
 SKY_TRANSPARENT_STOP = 0.2
 SKY_OPACITY_SCALE = 0.6
 SKY_MAX_ALPHA = int(100 * SKY_OPACITY_SCALE)
 GWL_EXSTYLE = -20
+HWND_TOPMOST = -1
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 POMODORO_PANEL_WIDTH = 184
 POMODORO_PANEL_HEIGHT = 58
 POMODORO_PANEL_MARGIN = 12
+TOPMOST_REASSERT_INTERVAL_MS = 250
+
+
+def strip_decor_layout(
+    template_id: str,
+    strip_width_px: int,
+) -> tuple[tuple[str, int], ...]:
+    """Return fixed decor tile ids and local x offsets for one strip template."""
+    template = STRIP_TEMPLATES_BY_ID.get(template_id)
+    if template is None or strip_width_px <= 0:
+        return ()
+
+    max_x = max(0, strip_width_px - DECOR_DRAW_HEIGHT)
+    return tuple(
+        (placement.tile_id, min(placement.local_x, max_x))
+        for placement in template.placements
+    )
 
 
 class PomodoroPanel(QWidget):
@@ -139,7 +162,6 @@ class DesktopPetWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.scene_cycle = SceneCycle(SCENE_DURATION_SEC)
-        self.camera_x = 0.0
         self.pomodoro = PomodoroTimer()
         self.pet = PetState(
             x=24,
@@ -151,11 +173,12 @@ class DesktopPetWindow(QWidget):
         )
         self.weather = WeatherParticles(800, OVERLAY_HEIGHT)
         self.weather.set_weather(self.scene_cycle.weather)
-        self.pet_sheet = QPixmap(str(ASSET_DIR / "pet_walk.png"))
+        self.pet_sheet = QPixmap(str(ASSET_DIR / PET_SPRITE_FILE))
         if not self.pet_sheet.isNull():
             self.pet.frame_count = max(1, self.pet_sheet.width() // PET_FRAME_SIZE)
         self.scene_tiles: dict[str, QPixmap] = {}
         self.scaled_scene_tiles: dict[str, QPixmap] = {}
+        self.scaled_decor_tiles: dict[str, QPixmap] = {}
         self._load_scene_tiles()
 
         self._last_tick_ms: int | None = None
@@ -165,21 +188,22 @@ class DesktopPetWindow(QWidget):
         self.pomodoro_panel = PomodoroPanel(self.pomodoro, self.scene_cycle)
         self._position_pomodoro_panel()
         self.pomodoro_panel.show()
+        self._force_topmost()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
         self.timer.start(16)
+        self.topmost_timer = QTimer(self)
+        self.topmost_timer.timeout.connect(self._force_topmost)
+        self.topmost_timer.start(TOPMOST_REASSERT_INTERVAL_MS)
 
     def _load_scene_tiles(self) -> None:
         """只載入 SCENES 實際引用的 tile，保持素材 cache 精簡。"""
-        tile_files = {
-            scene.surface_tile_file
-            for scene in SCENES
-        } | {
-            scene.fill_tile_file
-            for scene in SCENES
-        }
-        for tile_file in tile_files:
-            self.scene_tiles[tile_file] = QPixmap(str(ASSET_DIR / tile_file))
+        atlas = QPixmap(str(ASSET_DIR / TILES_ATLAS_FILE))
+        if atlas.isNull():
+            return
+
+        for tile_id, rect in TILE_RECTS.items():
+            self.scene_tiles[tile_id] = atlas.copy(rect.x, rect.y, rect.width, rect.height)
 
     def _position_above_taskbar(self) -> None:
         """依主要螢幕與 taskbar 位置放置 overlay。"""
@@ -195,6 +219,7 @@ class DesktopPetWindow(QWidget):
             y = geometry.bottom() - 47 - OVERLAY_HEIGHT
 
         self.setGeometry(x, y, width, OVERLAY_HEIGHT)
+        self._ensure_stream_strip_count(width)
         self.pet.y = self._ground_top() - self.pet.height
         self.weather.set_bounds(width, OVERLAY_HEIGHT)
         if hasattr(self, "pomodoro_panel"):
@@ -213,7 +238,7 @@ class DesktopPetWindow(QWidget):
         scene_changed = self.scene_cycle.tick(delta)
         if scene_changed:
             self.weather.set_weather(self.scene_cycle.weather)
-        self.camera_x += SCENE_SCROLL_PX_PER_SEC * delta
+        self.scene_cycle.advance_stream(SCENE_SCROLL_PX_PER_SEC * delta)
         self.weather.tick(delta)
         self.pomodoro.tick(delta)
         self.pet.tick(delta, 0, max(0, self.width() - self.pet.width))
@@ -254,6 +279,36 @@ class DesktopPetWindow(QWidget):
             GWL_EXSTYLE,
             current_style | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         )
+        self._set_hwnd_topmost(hwnd)
+
+    def _force_topmost(self) -> None:
+        """Reassert Win32 topmost ordering after other windows become active."""
+        if sys.platform != "win32" or not hasattr(ctypes, "windll"):
+            return
+
+        self._show_and_raise(self)
+        self._set_hwnd_topmost(int(self.winId()))
+        if hasattr(self, "pomodoro_panel"):
+            self._show_and_raise(self.pomodoro_panel)
+            self._set_hwnd_topmost(int(self.pomodoro_panel.winId()))
+
+    def _show_and_raise(self, window: QWidget) -> None:
+        """Keep a tool window visible without asking for focus."""
+        if not window.isVisible():
+            window.show()
+        window.raise_()
+
+    def _set_hwnd_topmost(self, hwnd: int) -> None:
+        """Keep a window in the topmost z-order without taking focus."""
+        ctypes.windll.user32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
 
     def _position_pomodoro_panel(self) -> None:
         """把番茄鐘小視窗放在地面帶右下方。"""
@@ -271,20 +326,10 @@ class DesktopPetWindow(QWidget):
     def _draw_scene(self, painter: QPainter) -> None:
         """繪製天空漸變與地面；過渡期間同時使用新舊場景。"""
         scene = self.scene_cycle.scene
-        previous_scene = self.scene_cycle.previous_scene
-        progress = self.scene_cycle.transition_progress
         ground_top = self._ground_top()
 
-        if previous_scene is not None and progress < 1.0:
-            self._draw_sky(painter, previous_scene, ground_top)
-            painter.save()
-            painter.setOpacity(progress)
-            self._draw_sky(painter, scene, ground_top)
-            painter.restore()
-            self._draw_transition_ground(painter, previous_scene, scene, progress, ground_top)
-        else:
-            self._draw_sky(painter, scene, ground_top)
-            self._draw_ground(painter, scene, ground_top)
+        self._draw_sky(painter, scene, ground_top)
+        self._draw_ground(painter, ground_top)
 
         painter.fillRect(0, self.height() - 1, self.width(), 1, QColor("#202020"))
 
@@ -312,44 +357,53 @@ class DesktopPetWindow(QWidget):
             sky_color = QColor("#d9ecff")
         return sky_color
 
-    def _draw_ground(self, painter: QPainter, scene, ground_top: int) -> None:
+    def _draw_ground(self, painter: QPainter, ground_top: int) -> None:
         """以 camera_x 連續捲動地面 tile。"""
         painter.fillRect(0, ground_top, self.width(), self.height() - ground_top, QColor("#00000000"))
         # camera_x 持續累積；只有繪製 offset 取餘數，避免低速捲動被整數截斷。
-        offset = self.camera_x % TILE_DRAW_SIZE
+        strip_width = self.scene_cycle.strip_width_px
+        x = -self.scene_cycle.stream_offset_px
+        for strip in self.scene_cycle.strips:
+            scene = SCENES_BY_KEY[strip.scene_key]
+            rect = QRectF(x, ground_top, strip_width, self.height() - ground_top)
+            self._draw_ground_strip(painter, scene, strip.template_id, rect)
+            x += strip_width
+            if x >= self.width():
+                break
+
+    def _draw_ground_strip(self, painter: QPainter, scene: Scene, template_id: str, rect: QRectF) -> None:
+        """用裁切區域讓新場景從右側滑入，避免整段地面瞬間替換。"""
+        painter.save()
+        painter.setClipRect(rect.adjusted(0, -DECOR_DRAW_HEIGHT, 0, 0))
         for layer in range(GROUND_TILE_LAYERS):
-            tile_file = scene.surface_tile_file if layer == 0 else scene.fill_tile_file
-            tile = self._scaled_scene_tile(tile_file)
+            tile_id = scene.surface_tile_id if layer == 0 else scene.fill_tile_id
+            tile = self._scaled_scene_tile(tile_id)
             if tile is None:
                 continue
-            y = ground_top + layer * TILE_DRAW_SIZE
-            x = -offset
-            while x < self.width():
+            y = rect.y() + layer * TILE_DRAW_SIZE
+            x = rect.x()
+            while x < rect.right():
                 painter.drawPixmap(QPointF(x, y), tile)
                 x += TILE_DRAW_SIZE
-
-    def _draw_transition_ground(
-        self,
-        painter: QPainter,
-        previous_scene,
-        scene,
-        progress: float,
-        ground_top: int,
-    ) -> None:
-        """用裁切區域讓新場景從右側滑入，避免整段地面瞬間替換。"""
-        painter.fillRect(0, ground_top, self.width(), self.height() - ground_top, QColor("#00000000"))
-        boundary = self.width() * (1.0 - progress)
-        ground_rect = QRectF(0, ground_top, self.width(), self.height() - ground_top)
-
-        painter.save()
-        painter.setClipRect(QRectF(0, ground_top, boundary, ground_rect.height()))
-        self._draw_ground(painter, previous_scene, ground_top)
+        self._draw_decor_layer(painter, scene, template_id, rect)
         painter.restore()
 
-        painter.save()
-        painter.setClipRect(QRectF(boundary, ground_top, self.width() - boundary, ground_rect.height()))
-        self._draw_ground(painter, scene, ground_top)
-        painter.restore()
+    def _draw_decor_layer(self, painter: QPainter, scene: Scene, template_id: str, rect: QRectF) -> None:
+        """Draw deterministic per-strip decor near the ground edge."""
+        for tile_id, local_x in strip_decor_layout(template_id, int(rect.width())):
+            if tile_id not in scene.decor_tile_ids:
+                continue
+            tile = self._scaled_decor_tile(tile_id)
+            if tile is None:
+                continue
+            painter.drawPixmap(QPointF(rect.x() + local_x, rect.y() - tile.height()), tile)
+
+    def _ensure_stream_strip_count(self, viewport_width: int) -> None:
+        """Keep enough strips to cover the overlay width plus one incoming strip."""
+        strip_width = max(1, self.scene_cycle.strip_width_px)
+        needed = viewport_width // strip_width + 2
+        while len(self.scene_cycle.strips) < needed:
+            self.scene_cycle.strips.append(self.scene_cycle._new_strip(self.scene_cycle.scene.key))
 
     def _ground_top(self) -> int:
         """計算角色站立的地面上緣 y 座標。"""
@@ -357,12 +411,12 @@ class DesktopPetWindow(QWidget):
         height = self.height() if self.height() > ground_height else OVERLAY_HEIGHT
         return height - ground_height
 
-    def _scaled_scene_tile(self, tile_file: str) -> QPixmap | None:
+    def _scaled_scene_tile(self, tile_id: str) -> QPixmap | None:
         """把 32x32 原始 tile 快取成 overlay 實際繪製尺寸。"""
-        if tile_file in self.scaled_scene_tiles:
-            return self.scaled_scene_tiles[tile_file]
+        if tile_id in self.scaled_scene_tiles:
+            return self.scaled_scene_tiles[tile_id]
 
-        tile = self.scene_tiles.get(tile_file)
+        tile = self.scene_tiles.get(tile_id)
         if tile is None or tile.isNull():
             return None
 
@@ -372,8 +426,45 @@ class DesktopPetWindow(QWidget):
             Qt.AspectRatioMode.IgnoreAspectRatio,
             Qt.TransformationMode.FastTransformation,
         )
-        self.scaled_scene_tiles[tile_file] = scaled
+        self.scaled_scene_tiles[tile_id] = scaled
         return scaled
+
+    def _scaled_decor_tile(self, tile_id: str) -> QPixmap | None:
+        """Scale decor tiles separately from ground tiles."""
+        if tile_id in self.scaled_decor_tiles:
+            return self.scaled_decor_tiles[tile_id]
+
+        tile = self.scene_tiles.get(tile_id)
+        if tile is None or tile.isNull():
+            return None
+
+        tile = self._crop_transparent_padding(tile)
+        scaled = tile.scaledToHeight(
+            DECOR_DRAW_HEIGHT,
+            Qt.TransformationMode.FastTransformation,
+        )
+        self.scaled_decor_tiles[tile_id] = scaled
+        return scaled
+
+    def _crop_transparent_padding(self, tile: QPixmap) -> QPixmap:
+        """Crop transparent padding so decor props fill their intended height."""
+        image = tile.toImage()
+        min_x = image.width()
+        min_y = image.height()
+        max_x = -1
+        max_y = -1
+        for y in range(image.height()):
+            for x in range(image.width()):
+                if image.pixelColor(x, y).alpha() == 0:
+                    continue
+                min_x = min(min_x, x)
+                min_y = min(min_y, y)
+                max_x = max(max_x, x)
+                max_y = max(max_y, y)
+
+        if max_x < min_x or max_y < min_y:
+            return tile
+        return tile.copy(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
 
     def _draw_weather(self, painter: QPainter) -> None:
         """依目前天氣繪製太陽、雨或雪。"""

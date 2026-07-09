@@ -13,5 +13,5 @@ PET_SPEED_PX_PER_SEC = 0.0
 PET_ANIMATION_FPS = 10.0
 
 # 場景切換暫時維持 5 秒，方便快速觀察原型效果。
-SCENE_DURATION_SEC = 5
+SCENE_DURATION_SEC = 20
 ASSET_DIR = Path(__file__).resolve().parent.parent / "assets"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""從測試人物來源圖產生 v0.1.0 使用的 pet_walk.png。"""
+"""Build pixel_guy.png from the hatch walking-right strip."""
 
 from collections import deque
 from pathlib import Path
@@ -13,38 +13,47 @@ sys.path.insert(0, str(ROOT_DIR))
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 
+from desktop_pet.assets import PET_SPRITE_FILE
 from desktop_pet.settings import ASSET_DIR, PET_FRAME_SIZE
 
 
-SOURCE = ASSET_DIR / "pixel_guy_001_strolling_in_place.png"
-OUTPUT = ASSET_DIR / "pet_walk.png"
-FRAME_SOURCE_INDICES: tuple[int, ...] | None = (0, 1, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1)
+SOURCE = ROOT_DIR / "hatch_runs" / "pixel_guy_codex_pet_20260704" / "extra" / "walking-right.png"
+OUTPUT = ASSET_DIR / PET_SPRITE_FILE
+FRAME_COUNT = 25
+SOURCE_FRAME_COUNT = 8
+REFERENCE_TARGET_HEIGHT = 60
+BACKGROUND_DISTANCE_THRESHOLD = 120
+FRAME_SOURCE_INDICES = tuple(round(index * (SOURCE_FRAME_COUNT - 1) / 23) for index in range(24)) + (0,)
 
 
-def is_background(color: QColor) -> bool:
-    """判斷來源圖中的青綠背景色。"""
-    red = color.red()
-    green = color.green()
-    blue = color.blue()
-    return red < 80 and green > 150 and blue > 130 and abs(green - blue) < 95
+def color_distance(left: QColor, right: QColor) -> int:
+    return (
+        abs(left.red() - right.red())
+        + abs(left.green() - right.green())
+        + abs(left.blue() - right.blue())
+    )
+
+
+def is_background(color: QColor, background: QColor) -> bool:
+    if color.alpha() == 0:
+        return True
+    return color_distance(color, background) <= BACKGROUND_DISTANCE_THRESHOLD
 
 
 def foreground_bounds(image: QImage) -> list[QRect]:
-    """找出來源圖中每個人物影格的外框。"""
+    background = image.pixelColor(0, 0)
     width = image.width()
     height = image.height()
     mask = bytearray(width * height)
 
-    # 來源圖是青綠背景的多影格截圖，先用連通區塊找出每個人物影格。
     for y in range(height):
         row = y * width
         for x in range(width):
-            if not is_background(image.pixelColor(x, y)):
+            if not is_background(image.pixelColor(x, y), background):
                 mask[row + x] = 1
 
     visited = bytearray(width * height)
     bounds: list[QRect] = []
-
     for start in range(width * height):
         if not mask[start] or visited[start]:
             continue
@@ -74,37 +83,41 @@ def foreground_bounds(image: QImage) -> list[QRect]:
                     queue.append(index)
 
         rect = QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
-        if count > 1_000 and rect.width() > 40 and rect.height() > 80:
+        if count > 10_000 and rect.width() > 80 and rect.height() > 120:
             bounds.append(rect)
 
     return sorted(bounds, key=lambda rect: rect.x())
 
 
 def transparent_crop(image: QImage, rect: QRect) -> QImage:
-    """裁切單一影格，並把背景轉成透明。"""
+    background = image.pixelColor(0, 0)
     cropped = image.copy(rect).convertToFormat(QImage.Format.Format_ARGB32)
     for y in range(cropped.height()):
         for x in range(cropped.width()):
             color = cropped.pixelColor(x, y)
-            if is_background(color):
+            if is_background(color, background):
                 color.setAlpha(0)
+                color.setRed(0)
+                color.setGreen(0)
+                color.setBlue(0)
                 cropped.setPixelColor(x, y, color)
     return cropped
 
 
 def fit_into_frame(source: QImage) -> QImage:
-    """把裁切出的角色縮放並置底到固定 64x64 影格。"""
     frame = QImage(PET_FRAME_SIZE, PET_FRAME_SIZE, QImage.Format.Format_ARGB32)
     frame.fill(Qt.GlobalColor.transparent)
 
-    max_width = PET_FRAME_SIZE - 8
-    max_height = PET_FRAME_SIZE - 4
-    scaled_size = QSize(source.width(), source.height())
-    scaled_size.scale(max_width, max_height, Qt.AspectRatioMode.KeepAspectRatio)
-    scaled = source.scaled(
-        scaled_size,
+    target_size = QSize(source.width(), source.height())
+    target_size.scale(
+        PET_FRAME_SIZE - 4,
+        REFERENCE_TARGET_HEIGHT,
         Qt.AspectRatioMode.KeepAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
+    )
+    scaled = source.scaled(
+        target_size,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.FastTransformation,
     )
 
     painter = QPainter(frame)
@@ -115,33 +128,31 @@ def fit_into_frame(source: QImage) -> QImage:
     return frame
 
 
-def build_sprite_sheet(source_path: Path = SOURCE, output_path: Path = OUTPUT) -> None:
-    """依指定影格序列輸出橫向排列的 sprite sheet。"""
+def source_frames(source_path: Path = SOURCE) -> list[QImage]:
     image = QImage(str(source_path))
     if image.isNull():
-        raise RuntimeError(f"Cannot load source image: {source_path}")
+        raise RuntimeError(f"Cannot load source sprite sheet: {source_path}")
 
     bounds = foreground_bounds(image)
-    if FRAME_SOURCE_INDICES is not None and len(bounds) > max(FRAME_SOURCE_INDICES):
-        bounds = [bounds[index] for index in FRAME_SOURCE_INDICES]
+    if len(bounds) != SOURCE_FRAME_COUNT:
+        raise RuntimeError(f"Expected {SOURCE_FRAME_COUNT} source poses, got {len(bounds)}")
 
-    frames = []
-    for rect in bounds:
-        cropped = transparent_crop(image, rect)
-        frames.append(fit_into_frame(cropped))
-    if not frames:
-        raise RuntimeError(f"No character frames found in: {source_path}")
+    return [fit_into_frame(transparent_crop(image, rect)) for rect in bounds]
 
-    sheet = QImage(PET_FRAME_SIZE * len(frames), PET_FRAME_SIZE, QImage.Format.Format_ARGB32)
+
+def build_sprite_sheet(source_path: Path = SOURCE, output_path: Path = OUTPUT) -> None:
+    frames = source_frames(source_path)
+    sheet = QImage(PET_FRAME_SIZE * FRAME_COUNT, PET_FRAME_SIZE, QImage.Format.Format_ARGB32)
     sheet.fill(Qt.GlobalColor.transparent)
+
     painter = QPainter(sheet)
-    for index, frame in enumerate(frames):
-        painter.drawImage(index * PET_FRAME_SIZE, 0, frame)
+    for frame_index, source_index in enumerate(FRAME_SOURCE_INDICES):
+        painter.drawImage(frame_index * PET_FRAME_SIZE, 0, frames[source_index])
     painter.end()
 
     if not sheet.save(str(output_path)):
         raise RuntimeError(f"Cannot save sprite sheet: {output_path}")
-    print(f"Saved {len(frames)} frames to {output_path}")
+    print(f"Saved {FRAME_COUNT} frames to {output_path}")
 
 
 if __name__ == "__main__":

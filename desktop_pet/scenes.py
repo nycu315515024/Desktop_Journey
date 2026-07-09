@@ -1,118 +1,230 @@
 from __future__ import annotations
 
-"""場景資料與場景循環狀態。"""
+"""Scene data and the v0.2.0 strip streaming model."""
 
 from dataclasses import dataclass
+import random
 
 
 @dataclass(frozen=True)
 class Scene:
-    """描述一個 biome(生態域) 需要的 tile、天氣與番茄鐘色彩。"""
+    """One biome and the tile ids used by its ground strips."""
 
     key: str
     display_name: str
-    surface_tile_file: str
-    fill_tile_file: str
+    surface_tile_id: str
+    fill_tile_id: str
+    decor_tile_ids: tuple[str, ...]
+    strip_template_ids: tuple[str, ...]
     weather_options: tuple[str, ...]
     pomodoro_color: str
 
 
+@dataclass(frozen=True)
+class DecorPlacement:
+    """One decor prop inside a 64px scene strip."""
+
+    tile_id: str
+    local_x: int
+
+
+@dataclass(frozen=True)
+class StripTemplate:
+    """Fixed decor composition for a streamed scene strip."""
+
+    template_id: str
+    scene_key: str
+    placements: tuple[DecorPlacement, ...]
+
+
+@dataclass(frozen=True)
+class SceneStrip:
+    """A fixed-width strip in the streamed ground queue."""
+
+    scene_key: str
+    seed: int
+    template_id: str
+
+
 SCENES: tuple[Scene, ...] = (
-    # v0.1.0 先共用少量 tile，之後可在 v0.2.0 擴充為 chunk/strip streaming。
     Scene(
         "grassland",
         "Grassland",
-        "tiles/edge_grass_dirt_bottom.png",
-        "tiles/dirt.png",
+        "grass_edge",
+        "dirt",
+        ("grass_clump", "flower", "pebble"),
+        ("grass_plain", "grass_flower_patch", "grass_stone_cluster"),
         ("sunny", "rain"),
         "#3f8f4f",
     ),
     Scene(
         "desert",
         "Desert",
-        "tiles/dirt.png",
-        "tiles/dirt.png",
+        "desert",
+        "desert",
+        ("cactus_small", "dry_grass", "pebble"),
+        ("desert_plain", "desert_cactus_cluster", "desert_dry_grass_patch"),
         ("sunny",),
         "#b8792a",
     ),
     Scene(
-        "rainforest",
-        "Rainforest",
-        "tiles/edge_grass_dirt_bottom.png",
-        "tiles/dirt.png",
-        ("rain", "sunny"),
-        "#27705a",
-    ),
-    Scene(
         "snowfield",
         "Snowfield",
-        "tiles/edge_dirt_stone_bottom.png",
-        "tiles/stone.png",
+        "snow_edge",
+        "snow",
+        ("snow_pile", "pebble"),
+        ("snow_plain", "snow_drift", "snow_rock_cluster"),
         ("snow", "sunny"),
         "#5f8fac",
     ),
 )
 
+SCENES_BY_KEY = {scene.key: scene for scene in SCENES}
+
+STRIP_TEMPLATES: tuple[StripTemplate, ...] = (
+    StripTemplate("grass_plain", "grassland", ()),
+    StripTemplate(
+        "grass_flower_patch",
+        "grassland",
+        (
+            DecorPlacement("grass_clump", 4),
+            DecorPlacement("flower", 26),
+            DecorPlacement("grass_clump", 46),
+        ),
+    ),
+    StripTemplate(
+        "grass_stone_cluster",
+        "grassland",
+        (
+            DecorPlacement("pebble", 14),
+            DecorPlacement("grass_clump", 30),
+            DecorPlacement("pebble", 42),
+        ),
+    ),
+    StripTemplate("desert_plain", "desert", ()),
+    StripTemplate(
+        "desert_cactus_cluster",
+        "desert",
+        (
+            DecorPlacement("cactus_small", 8),
+            DecorPlacement("pebble", 28),
+            DecorPlacement("dry_grass", 42),
+        ),
+    ),
+    StripTemplate(
+        "desert_dry_grass_patch",
+        "desert",
+        (
+            DecorPlacement("dry_grass", 10),
+            DecorPlacement("dry_grass", 28),
+            DecorPlacement("pebble", 46),
+        ),
+    ),
+    StripTemplate("snow_plain", "snowfield", ()),
+    StripTemplate(
+        "snow_drift",
+        "snowfield",
+        (
+            DecorPlacement("snow_pile", 8),
+            DecorPlacement("snow_pile", 30),
+            DecorPlacement("pebble", 46),
+        ),
+    ),
+    StripTemplate(
+        "snow_rock_cluster",
+        "snowfield",
+        (
+            DecorPlacement("pebble", 12),
+            DecorPlacement("snow_pile", 28),
+            DecorPlacement("pebble", 42),
+        ),
+    ),
+)
+STRIP_TEMPLATES_BY_ID = {template.template_id: template for template in STRIP_TEMPLATES}
+
+TEMPLATE_BUCKETS_BY_SCENE: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "grassland": (("grass_plain",), ("grass_flower_patch",), ("grass_stone_cluster",)),
+    "desert": (("desert_plain",), ("desert_dry_grass_patch",), ("desert_cactus_cluster",)),
+    "snowfield": (("snow_plain",), ("snow_drift",), ("snow_rock_cluster",)),
+}
+
+
+def choose_strip_template(scene_key: str, seed: int) -> str:
+    """Choose a strip template with 50/30/20 plain/light/feature density."""
+    plain, light, feature = TEMPLATE_BUCKETS_BY_SCENE[scene_key]
+    rng = random.Random(seed)
+    roll = rng.random()
+    if roll < 0.5:
+        return rng.choice(plain)
+    if roll < 0.8:
+        return rng.choice(light)
+    return rng.choice(feature)
+
 
 class SceneCycle:
-    """依固定時間切換場景，並保留過渡期間所需的前一場景。"""
+    """Cycle scenes by streaming fixed-width strips into the viewport."""
 
     def __init__(
         self,
         scene_duration_seconds: float,
-        transition_seconds: float = 2.5,
+        strip_count: int = 18,
+        strip_width_px: int = 64,
     ) -> None:
         self.scene_duration_seconds = scene_duration_seconds
-        self.transition_seconds = transition_seconds
+        self.strip_width_px = strip_width_px
         self.scene_index = 0
         self.weather_index = 0
         self.elapsed_seconds = 0.0
-        self.previous_scene_index: int | None = None
-        self.transition_elapsed_seconds = 0.0
+        self.stream_offset_px = 0.0
+        self.next_strip_seed = 0
+        self.strips = [self._new_strip(self.scene.key) for _ in range(strip_count)]
 
     @property
     def scene(self) -> Scene:
-        """目前正在進入或已完成切換的場景。"""
+        """The scene used for new strips and weather state."""
         return SCENES[self.scene_index]
 
     @property
-    def previous_scene(self) -> Scene | None:
-        """過渡期間的舊場景；沒有過渡時回傳 None。"""
-        if self.previous_scene_index is None:
-            return None
-        return SCENES[self.previous_scene_index]
-
-    @property
-    def transition_progress(self) -> float:
-        """場景過渡進度，範圍為 0.0 到 1.0。"""
-        if self.previous_scene_index is None:
-            return 1.0
-        if self.transition_seconds <= 0:
-            return 1.0
-        return min(1.0, self.transition_elapsed_seconds / self.transition_seconds)
-
-    @property
     def weather(self) -> str:
-        """依目前場景挑選天氣。"""
+        """Current weather option for the active scene."""
         options = self.scene.weather_options
         return options[self.weather_index % len(options)]
 
     def tick(self, delta_seconds: float) -> bool:
-        """推進場景時間；發生場景切換時回傳 True。"""
-        # previous_scene_index 只在過渡期間保留，讓畫面能同時畫舊場景與新場景。
-        if self.previous_scene_index is not None:
-            self.transition_elapsed_seconds += delta_seconds
-            if self.transition_progress >= 1.0:
-                self.previous_scene_index = None
-                self.transition_elapsed_seconds = 0.0
-
+        """Advance scene timing and return True when new strips should change biome."""
         self.elapsed_seconds += delta_seconds
         if self.elapsed_seconds < self.scene_duration_seconds:
             return False
 
-        self.elapsed_seconds %= self.scene_duration_seconds
-        self.previous_scene_index = self.scene_index
-        self.transition_elapsed_seconds = 0.0
+        if self.scene_duration_seconds > 0:
+            self.elapsed_seconds %= self.scene_duration_seconds
+        else:
+            self.elapsed_seconds = 0.0
+
         self.scene_index = (self.scene_index + 1) % len(SCENES)
         self.weather_index = (self.weather_index + 1) % len(self.scene.weather_options)
         return True
+
+    def advance_stream(self, distance_px: float) -> int:
+        """Scroll strips left and append new active-scene strips from the right."""
+        if distance_px <= 0 or self.strip_width_px <= 0:
+            return 0
+
+        self.stream_offset_px += distance_px
+        appended = 0
+        while self.stream_offset_px >= self.strip_width_px:
+            self.stream_offset_px -= self.strip_width_px
+            if self.strips:
+                self.strips.pop(0)
+            self.strips.append(self._new_strip(self.scene.key))
+            appended += 1
+        return appended
+
+    def _new_strip(self, scene_key: str) -> SceneStrip:
+        strip = SceneStrip(
+            scene_key,
+            self.next_strip_seed,
+            choose_strip_template(scene_key, self.next_strip_seed),
+        )
+        self.next_strip_seed += 1
+        return strip
