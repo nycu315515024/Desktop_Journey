@@ -3,7 +3,10 @@ from __future__ import annotations
 """桌面寵物 overlay 視窗、場景繪製與番茄鐘面板。"""
 
 import ctypes
+from dataclasses import dataclass
+import math
 from pathlib import Path
+import random
 import sys
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -11,19 +14,20 @@ if str(ROOT_DIR) not in sys.path:
     # 支援直接執行本檔或工具載入本檔時，仍能找到 desktop_pet package。
     sys.path.insert(0, str(ROOT_DIR))
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from desktop_pet.assets import ensure_required_assets
 from desktop_pet.pet import PetState
 from desktop_pet.pomodoro import PomodoroTimer
-from desktop_pet.scenes import SCENES, SceneCycle
+from desktop_pet.scenes import SCENES, Scene, SceneCycle
 from desktop_pet.settings import (
     APP_NAME,
     ASSET_DIR,
     OVERLAY_HEIGHT,
     PET_ANIMATION_FPS,
+    PET_DISPLAY_SIZE,
     PET_FRAME_SIZE,
     PET_SPEED_PX_PER_SEC,
     SCENE_DURATION_SEC,
@@ -32,18 +36,47 @@ from desktop_pet.taskbar import get_taskbar_info
 from desktop_pet.weather import WeatherParticles
 
 
-TILE_DRAW_SIZE = 8
-GROUND_TILE_LAYERS = 2
+GROUND_STRIP_HEIGHT = 32
+DECORATION_FRAME_WIDTH = 64
+DECORATION_GROUND_OVERLAP = 2
+DECORATION_SPACING = 360
+TREE_SPACING = 560
+DECORATION_EDGE_PADDING = 24
+DECORATION_MIN_GAP = 96
+TREE_MIN_GAP = 180
+STRIP_SEGMENT_OVERLAP = 1
 SCENE_SCROLL_PX_PER_SEC = 24
 SKY_TRANSPARENT_STOP = 0.2
-SKY_OPACITY_SCALE = 0.6
-SKY_MAX_ALPHA = int(100 * SKY_OPACITY_SCALE)
+SKY_STYLES = {
+    "grassland": ("#d7f0ff", "#86c889", 58),
+    "desert": ("#ffe7b8", "#d99b4a", 70),
+    "snowfield": ("#f2fbff", "#b8d6f0", 62),
+    "rainforest": ("#bde6d1", "#3f8b68", 74),
+}
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 POMODORO_PANEL_WIDTH = 184
 POMODORO_PANEL_HEIGHT = 58
 POMODORO_PANEL_MARGIN = 12
+
+
+@dataclass(frozen=True)
+class DecorationPlacement:
+    decoration_file: str
+    frame_index: int
+    x: float
+
+
+@dataclass
+class SceneStripSegment:
+    strip_file: str
+    scene: Scene
+    segment_type: str
+    width: int
+    x: float
+    seed: int
+    decorations: list[DecorationPlacement]
 
 
 class PomodoroPanel(QWidget):
@@ -143,9 +176,9 @@ class DesktopPetWindow(QWidget):
         self.pomodoro = PomodoroTimer()
         self.pet = PetState(
             x=24,
-            y=self._ground_top() - PET_FRAME_SIZE,
-            width=PET_FRAME_SIZE,
-            height=PET_FRAME_SIZE,
+            y=self._ground_top() - PET_DISPLAY_SIZE,
+            width=PET_DISPLAY_SIZE,
+            height=PET_DISPLAY_SIZE,
             speed_px_per_sec=PET_SPEED_PX_PER_SEC,
             animation_fps=PET_ANIMATION_FPS,
         )
@@ -154,13 +187,18 @@ class DesktopPetWindow(QWidget):
         self.pet_sheet = QPixmap(str(ASSET_DIR / "pet_walk.png"))
         if not self.pet_sheet.isNull():
             self.pet.frame_count = max(1, self.pet_sheet.width() // PET_FRAME_SIZE)
-        self.scene_tiles: dict[str, QPixmap] = {}
-        self.scaled_scene_tiles: dict[str, QPixmap] = {}
-        self._load_scene_tiles()
+        self.scene_strips: dict[str, QPixmap] = {}
+        self.scene_decorations: dict[str, QPixmap] = {}
+        self.decoration_frame_bottoms: dict[str, list[int]] = {}
+        self.scene_strip_queue: list[SceneStripSegment] = []
+        self.next_segment_id = 0
+        self._load_scene_strips()
+        self._load_scene_decorations()
 
         self._last_tick_ms: int | None = None
 
         self._position_above_taskbar()
+        self._fill_scene_strip_queue(self.scene_cycle.scene)
         self._enable_click_through()
         self.pomodoro_panel = PomodoroPanel(self.pomodoro, self.scene_cycle)
         self._position_pomodoro_panel()
@@ -169,17 +207,164 @@ class DesktopPetWindow(QWidget):
         self.timer.timeout.connect(self._on_tick)
         self.timer.start(16)
 
-    def _load_scene_tiles(self) -> None:
-        """只載入 SCENES 實際引用的 tile，保持素材 cache 精簡。"""
-        tile_files = {
-            scene.surface_tile_file
+    def _load_scene_strips(self) -> None:
+        """只載入 SCENES 實際引用的 strip，保持素材 cache 精簡。"""
+        strip_files = {
+            strip_file
+            for scene in SCENES
+            for strip_file in (scene.strip_file, scene.transition_strip_file)
+            if strip_file is not None
+        }
+        for strip_file in strip_files:
+            self.scene_strips[strip_file] = QPixmap(str(ASSET_DIR / strip_file))
+
+    def _load_scene_decorations(self) -> None:
+        """只載入 SCENES 實際引用的 decoration spritesheet。"""
+        decoration_files = {
+            scene.decoration_file
             for scene in SCENES
         } | {
-            scene.fill_tile_file
+            scene.tree_file
             for scene in SCENES
         }
-        for tile_file in tile_files:
-            self.scene_tiles[tile_file] = QPixmap(str(ASSET_DIR / tile_file))
+        for decoration_file in decoration_files:
+            sheet = QPixmap(str(ASSET_DIR / decoration_file))
+            self.scene_decorations[decoration_file] = sheet
+            self.decoration_frame_bottoms[decoration_file] = self._decoration_frame_bottoms(sheet)
+
+    def _advance_scene_strip_queue(self, delta_seconds: float) -> None:
+        distance = SCENE_SCROLL_PX_PER_SEC * delta_seconds
+        for segment in self.scene_strip_queue:
+            segment.x -= distance
+
+        while self.scene_strip_queue and self.scene_strip_queue[0].x + self.scene_strip_queue[0].width <= 0:
+            self.scene_strip_queue.pop(0)
+
+    def _schedule_scene_transition(self, previous_scene: Scene, scene: Scene) -> None:
+        self._append_scene_strip_segment(previous_scene, previous_scene.strip_file, "normal")
+        transition_file = self._transition_strip_file(previous_scene, scene)
+        if transition_file is not None:
+            self._append_scene_strip_segment(previous_scene, transition_file, "transition")
+        self._append_scene_strip_segment(scene, scene.strip_file, "normal")
+        self._append_scene_strip_segment(scene, scene.strip_file, "normal")
+
+    def _fill_scene_strip_queue(self, scene: Scene) -> None:
+        while self._scene_strip_queue_right_edge() < self.width() + self._strip_width(scene.strip_file):
+            self._append_scene_strip_segment(scene, scene.strip_file, "normal")
+
+    def _append_scene_strip_segment(self, scene: Scene, strip_file: str, segment_type: str) -> None:
+        segment_id = self.next_segment_id
+        self.next_segment_id += 1
+        width = self._strip_width(strip_file)
+        seed = self._segment_seed(scene, strip_file, segment_type, segment_id)
+        self.scene_strip_queue.append(
+            SceneStripSegment(
+                strip_file,
+                scene,
+                segment_type,
+                width,
+                self._scene_strip_queue_right_edge(),
+                seed,
+                self._build_segment_decorations(scene, width, segment_type, seed),
+            )
+        )
+
+    def _scene_strip_queue_right_edge(self) -> float:
+        if not self.scene_strip_queue:
+            return 0.0
+        last_segment = self.scene_strip_queue[-1]
+        return last_segment.x + last_segment.width
+
+    def _strip_width(self, strip_file: str) -> int:
+        strip = self.scene_strips.get(strip_file)
+        if strip is None or strip.isNull():
+            return max(1, self.width())
+        return max(1, strip.width())
+
+    def _segment_seed(self, scene: Scene, strip_file: str, segment_type: str, segment_id: int) -> int:
+        text = f"{scene.key}:{strip_file}:{segment_type}:{segment_id}"
+        seed = 0
+        for char in text:
+            seed = (seed * 131 + ord(char)) & 0xFFFFFFFF
+        return seed
+
+    def _build_segment_decorations(
+        self,
+        scene: Scene,
+        segment_width: int,
+        segment_type: str,
+        seed: int,
+    ) -> list[DecorationPlacement]:
+        rng = random.Random(seed)
+        placements: list[DecorationPlacement] = []
+        tree_count = 0 if segment_type == "transition" else max(1, segment_width // TREE_SPACING)
+        decoration_count = max(1, segment_width // DECORATION_SPACING)
+        if segment_type == "transition":
+            decoration_count = max(1, decoration_count // 2)
+
+        self._add_decoration_placements(
+            placements,
+            scene.tree_file,
+            segment_width,
+            tree_count,
+            TREE_MIN_GAP,
+            rng,
+        )
+        self._add_decoration_placements(
+            placements,
+            scene.decoration_file,
+            segment_width,
+            decoration_count,
+            DECORATION_MIN_GAP,
+            rng,
+        )
+        return placements
+
+    def _add_decoration_placements(
+        self,
+        placements: list[DecorationPlacement],
+        decoration_file: str,
+        segment_width: int,
+        count: int,
+        min_gap: int,
+        rng: random.Random,
+    ) -> None:
+        sheet = self.scene_decorations.get(decoration_file)
+        if sheet is None or sheet.isNull() or count <= 0:
+            return
+
+        frame_count = max(1, sheet.width() // DECORATION_FRAME_WIDTH)
+        used_x: list[float] = []
+        min_x = DECORATION_EDGE_PADDING
+        max_x = max(min_x, segment_width - DECORATION_FRAME_WIDTH - DECORATION_EDGE_PADDING)
+        for _ in range(count):
+            x = self._decoration_x(min_x, max_x, min_gap, used_x, rng)
+            if x is None:
+                continue
+            used_x.append(x)
+            placements.append(
+                DecorationPlacement(
+                    decoration_file,
+                    rng.randrange(frame_count),
+                    x,
+                )
+            )
+
+    def _decoration_x(
+        self,
+        min_x: int,
+        max_x: int,
+        min_gap: int,
+        used_x: list[float],
+        rng: random.Random,
+    ) -> float | None:
+        for _ in range(8):
+            x = rng.uniform(min_x, max_x)
+            if all(abs(x - used) >= min_gap for used in used_x):
+                return x
+        if not used_x:
+            return rng.uniform(min_x, max_x)
+        return None
 
     def _position_above_taskbar(self) -> None:
         """依主要螢幕與 taskbar 位置放置 overlay。"""
@@ -211,9 +396,14 @@ class DesktopPetWindow(QWidget):
         self._last_tick_ms = current_ms
 
         scene_changed = self.scene_cycle.tick(delta)
-        if scene_changed:
-            self.weather.set_weather(self.scene_cycle.weather)
         self.camera_x += SCENE_SCROLL_PX_PER_SEC * delta
+        self._advance_scene_strip_queue(delta)
+        if scene_changed and self.scene_cycle.previous_scene is not None:
+            self._schedule_scene_transition(self.scene_cycle.previous_scene, self.scene_cycle.scene)
+        self._fill_scene_strip_queue(self.scene_cycle.scene)
+        visual_weather = self._visual_scene_weather()
+        if visual_weather != self.weather.weather:
+            self.weather.set_weather(visual_weather)
         self.weather.tick(delta)
         self.pomodoro.tick(delta)
         self.pet.tick(delta, 0, max(0, self.width() - self.pet.width))
@@ -270,122 +460,207 @@ class DesktopPetWindow(QWidget):
 
     def _draw_scene(self, painter: QPainter) -> None:
         """繪製天空漸變與地面；過渡期間同時使用新舊場景。"""
-        scene = self.scene_cycle.scene
-        previous_scene = self.scene_cycle.previous_scene
-        progress = self.scene_cycle.transition_progress
+        scene = self._visual_scene()
         ground_top = self._ground_top()
 
-        if previous_scene is not None and progress < 1.0:
-            self._draw_sky(painter, previous_scene, ground_top)
-            painter.save()
-            painter.setOpacity(progress)
+        if self.scene_strip_queue:
             self._draw_sky(painter, scene, ground_top)
-            painter.restore()
-            self._draw_transition_ground(painter, previous_scene, scene, progress, ground_top)
+            self._draw_queued_ground(painter, ground_top)
+            self._draw_queued_decorations(painter, ground_top)
         else:
             self._draw_sky(painter, scene, ground_top)
             self._draw_ground(painter, scene, ground_top)
+            self._draw_decorations(painter, scene, ground_top)
 
         painter.fillRect(0, self.height() - 1, self.width(), 1, QColor("#202020"))
 
     def _draw_sky(self, painter: QPainter, scene, ground_top: int) -> None:
         """依場景顏色畫出由透明到淡色的天空漸變。"""
-        sky_color = self._sky_color(scene)
+        top_color, bottom_color, max_alpha = self._sky_style(scene)
         gradient = QLinearGradient(0, 0, 0, ground_top)
-        transparent_sky = QColor(sky_color)
+        transparent_sky = QColor(top_color)
         transparent_sky.setAlpha(0)
-        opaque_sky = QColor(sky_color)
-        opaque_sky.setAlpha(SKY_MAX_ALPHA)
+        mid_sky = QColor(top_color)
+        mid_sky.setAlpha(max_alpha // 2)
+        opaque_sky = QColor(bottom_color)
+        opaque_sky.setAlpha(max_alpha)
         gradient.setColorAt(0.0, transparent_sky)
         gradient.setColorAt(SKY_TRANSPARENT_STOP, transparent_sky)
+        gradient.setColorAt(0.62, mid_sky)
         gradient.setColorAt(1.0, opaque_sky)
         painter.fillRect(0, 0, self.width(), ground_top, gradient)
 
-    def _sky_color(self, scene) -> QColor:
+    def _sky_style(self, scene) -> tuple[str, str, int]:
         """回傳指定場景使用的天空主色。"""
-        sky_color = QColor("#bde9ff")
-        if scene.key == "desert":
-            sky_color = QColor("#ffdca4")
-        elif scene.key == "rainforest":
-            sky_color = QColor("#a6d8c1")
-        elif scene.key == "snowfield":
-            sky_color = QColor("#d9ecff")
-        return sky_color
+        return SKY_STYLES.get(scene.key, SKY_STYLES["grassland"])
 
     def _draw_ground(self, painter: QPainter, scene, ground_top: int) -> None:
-        """以 camera_x 連續捲動地面 tile。"""
+        """以 camera_x 連續捲動地面 strip。"""
         painter.fillRect(0, ground_top, self.width(), self.height() - ground_top, QColor("#00000000"))
         # camera_x 持續累積；只有繪製 offset 取餘數，避免低速捲動被整數截斷。
-        offset = self.camera_x % TILE_DRAW_SIZE
-        for layer in range(GROUND_TILE_LAYERS):
-            tile_file = scene.surface_tile_file if layer == 0 else scene.fill_tile_file
-            tile = self._scaled_scene_tile(tile_file)
-            if tile is None:
-                continue
-            y = ground_top + layer * TILE_DRAW_SIZE
-            x = -offset
-            while x < self.width():
-                painter.drawPixmap(QPointF(x, y), tile)
-                x += TILE_DRAW_SIZE
-
-    def _draw_transition_ground(
-        self,
-        painter: QPainter,
-        previous_scene,
-        scene,
-        progress: float,
-        ground_top: int,
-    ) -> None:
-        """用裁切區域讓新場景從右側滑入，避免整段地面瞬間替換。"""
-        painter.fillRect(0, ground_top, self.width(), self.height() - ground_top, QColor("#00000000"))
-        boundary = self.width() * (1.0 - progress)
-        ground_rect = QRectF(0, ground_top, self.width(), self.height() - ground_top)
-
-        painter.save()
-        painter.setClipRect(QRectF(0, ground_top, boundary, ground_rect.height()))
-        self._draw_ground(painter, previous_scene, ground_top)
-        painter.restore()
-
-        painter.save()
-        painter.setClipRect(QRectF(boundary, ground_top, self.width() - boundary, ground_rect.height()))
-        self._draw_ground(painter, scene, ground_top)
-        painter.restore()
+        self._draw_strip(painter, scene.strip_file, ground_top)
 
     def _ground_top(self) -> int:
         """計算角色站立的地面上緣 y 座標。"""
-        ground_height = TILE_DRAW_SIZE * GROUND_TILE_LAYERS
+        ground_height = GROUND_STRIP_HEIGHT
         height = self.height() if self.height() > ground_height else OVERLAY_HEIGHT
         return height - ground_height
 
-    def _scaled_scene_tile(self, tile_file: str) -> QPixmap | None:
-        """把 32x32 原始 tile 快取成 overlay 實際繪製尺寸。"""
-        if tile_file in self.scaled_scene_tiles:
-            return self.scaled_scene_tiles[tile_file]
+    def _draw_queued_ground(self, painter: QPainter, ground_top: int) -> None:
+        painter.fillRect(0, ground_top, self.width(), self.height() - ground_top, QColor("#00000000"))
+        for segment in self.scene_strip_queue:
+            if segment.x < self.width() and segment.x + segment.width > 0:
+                self._draw_strip_segment(painter, segment, ground_top)
 
-        tile = self.scene_tiles.get(tile_file)
-        if tile is None or tile.isNull():
-            return None
+    def _draw_queued_decorations(self, painter: QPainter, ground_top: int) -> None:
+        for segment in self.scene_strip_queue:
+            if segment.x < self.width() and segment.x + segment.width > 0:
+                painter.save()
+                painter.setClipRect(QRect(int(segment.x), 0, segment.width, self.height()))
+                self._draw_segment_decorations(painter, segment, ground_top)
+                painter.restore()
 
-        scaled = tile.scaled(
-            TILE_DRAW_SIZE,
-            TILE_DRAW_SIZE,
-            Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.FastTransformation,
+    def _draw_strip_segment(
+        self,
+        painter: QPainter,
+        segment: SceneStripSegment,
+        ground_top: int,
+    ) -> None:
+        strip = self.scene_strips.get(segment.strip_file)
+        if strip is None or strip.isNull():
+            return
+
+        left = math.floor(segment.x)
+        right = math.ceil(segment.x + segment.width) + STRIP_SEGMENT_OVERLAP
+        source_width = min(strip.width(), max(1, right - left))
+        painter.save()
+        painter.setClipRect(QRect(left, ground_top, source_width, self.height() - ground_top))
+        painter.drawPixmap(
+            QPointF(left, ground_top),
+            strip,
+            QRect(0, 0, source_width, strip.height()),
         )
-        self.scaled_scene_tiles[tile_file] = scaled
-        return scaled
+        painter.restore()
+
+    def _visual_scene(self) -> Scene:
+        if not self.scene_strip_queue:
+            return self.scene_cycle.scene
+
+        screen_x = self.width() // 2
+        for segment in self.scene_strip_queue:
+            if segment.x <= screen_x < segment.x + segment.width:
+                return segment.scene
+        return self.scene_strip_queue[-1].scene
+
+    def _visual_scene_weather(self) -> str:
+        scene = self._visual_scene()
+        return scene.weather_options[0]
+
+    def _transition_strip_file(self, previous_scene, scene) -> str | None:
+        transition_file = previous_scene.transition_strip_file
+        if transition_file is None:
+            return None
+        expected_name = f"{previous_scene.key}_to_{scene.key}.png"
+        if Path(transition_file).name != expected_name:
+            return None
+        if transition_file not in self.scene_strips:
+            return None
+        return transition_file
+
+    def _draw_decorations(
+        self,
+        painter: QPainter,
+        scene,
+        ground_top: int,
+        area_x: float = 0.0,
+        area_width: int | None = None,
+    ) -> None:
+        """在地面邊緣保守地重複繪製目前地域的裝飾與樹木。"""
+        if area_width is None:
+            area_width = self.width()
+        seed = self._segment_seed(scene, scene.strip_file, "normal", 0)
+        decorations = self._build_segment_decorations(scene, area_width, "normal", seed)
+        self._draw_decoration_placements(painter, decorations, area_x, ground_top)
+
+    def _draw_segment_decorations(
+        self,
+        painter: QPainter,
+        segment: SceneStripSegment,
+        ground_top: int,
+    ) -> None:
+        self._draw_decoration_placements(painter, segment.decorations, segment.x, ground_top)
+
+    def _draw_decoration_placements(
+        self,
+        painter: QPainter,
+        decorations: list[DecorationPlacement],
+        segment_x: float,
+        ground_top: int,
+    ) -> None:
+        for decoration in decorations:
+            sheet = self.scene_decorations.get(decoration.decoration_file)
+            if sheet is None or sheet.isNull():
+                continue
+
+            frame_height = sheet.height()
+            frame_bottoms = self.decoration_frame_bottoms.get(decoration.decoration_file, [])
+            frame_index = min(decoration.frame_index, max(0, sheet.width() // DECORATION_FRAME_WIDTH - 1))
+            source = QRect(frame_index * DECORATION_FRAME_WIDTH, 0, DECORATION_FRAME_WIDTH, frame_height)
+            visible_bottom = (
+                frame_bottoms[frame_index]
+                if frame_index < len(frame_bottoms)
+                else frame_height - 1
+            )
+            target_y = ground_top - visible_bottom - 1 + DECORATION_GROUND_OVERLAP
+            painter.drawPixmap(QPointF(segment_x + decoration.x, target_y), sheet, source)
+
+    def _decoration_frame_bottoms(self, sheet: QPixmap) -> list[int]:
+        """回傳每個 decoration frame 最底部的不透明像素 y。"""
+        if sheet.isNull():
+            return []
+
+        image = sheet.toImage()
+        frame_count = max(1, sheet.width() // DECORATION_FRAME_WIDTH)
+        bottoms: list[int] = []
+        for frame_index in range(frame_count):
+            left = frame_index * DECORATION_FRAME_WIDTH
+            bottom = sheet.height() - 1
+            for y in range(sheet.height() - 1, -1, -1):
+                found = False
+                for x in range(left, min(left + DECORATION_FRAME_WIDTH, sheet.width())):
+                    if image.pixelColor(x, y).alpha() > 0:
+                        found = True
+                        break
+                if found:
+                    bottom = y
+                    break
+            bottoms.append(bottom)
+        return bottoms
+
+    def _draw_strip(self, painter: QPainter, strip_file: str, ground_top: int) -> None:
+        """依捲動 offset 水平重複繪製一張 strip。"""
+        strip = self.scene_strips.get(strip_file)
+        if strip is None or strip.isNull():
+            return
+
+        offset = self.camera_x % strip.width()
+        x = -offset
+        while x < self.width():
+            painter.drawPixmap(QPointF(x, ground_top), strip)
+            x += strip.width()
 
     def _draw_weather(self, painter: QPainter) -> None:
         """依目前天氣繪製太陽、雨或雪。"""
-        if self.scene_cycle.weather == "sunny":
+        weather = self._visual_scene_weather()
+        if weather == "sunny":
             painter.fillRect(self.width() - 76, 10, 18, 18, QColor("#ffd84d"))
             return
 
         ground_top = self._ground_top()
-        if self.scene_cycle.weather == "rain":
+        if weather in {"rain", "heavy_rain"}:
             for particle in self.weather.particles:
-                color = QColor("#4f8ed8")
-                color.setAlpha(self._gradient_alpha(particle.y, ground_top, 220))
+                color = QColor("#4f8ed8" if weather == "rain" else "#6db7c7")
+                color.setAlpha(self._gradient_alpha(particle.y, ground_top, 210))
                 painter.setPen(color)
                 painter.drawLine(
                     int(particle.x),
@@ -393,7 +668,7 @@ class DesktopPetWindow(QWidget):
                     int(particle.x - 5),
                     int(particle.y + particle.length),
                 )
-        elif self.scene_cycle.weather == "snow":
+        elif weather == "snow":
             for particle in self.weather.particles:
                 color = QColor("#ffffff")
                 color.setAlpha(self._gradient_alpha(particle.y, ground_top, 230))

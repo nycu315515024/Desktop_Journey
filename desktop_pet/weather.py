@@ -45,6 +45,8 @@ class WeatherParticles:
         target = 0
         if self.weather == "rain":
             target = 90
+        elif self.weather == "heavy_rain":
+            target = 130
         elif self.weather == "snow":
             target = 55
 
@@ -76,6 +78,14 @@ class WeatherParticles:
                 speed_y=self.random.uniform(18, 42),
                 drift_x=self.random.uniform(-14, 14),
                 length=2,
+            )
+        if self.weather == "heavy_rain":
+            return Particle(
+                x=x,
+                y=y,
+                speed_y=self.random.uniform(250, 360),
+                drift_x=self.random.uniform(-80, -35),
+                length=self.random.randint(10, 16),
             )
         return Particle(
             x=x,

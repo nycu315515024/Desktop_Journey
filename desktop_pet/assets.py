@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""集中管理 v0.1.0 啟動時必要的素材檢查。"""
+"""集中管理啟動時必要的素材檢查。"""
 
 from pathlib import Path
 
@@ -17,16 +17,20 @@ def ensure_required_assets(asset_dir: Path = ASSET_DIR) -> None:
 
 
 def required_asset_paths(asset_dir: Path = ASSET_DIR) -> tuple[Path, ...]:
-    """依目前場景設定推導 app 真正會載入的素材清單。"""
-    tile_files = {
-        scene.surface_tile_file
+    """依目前場景設定推導 app 真正會載入的角色與場景 strip 素材。"""
+    strip_files = {
+        strip_file
+        for scene in SCENES
+        for strip_file in (scene.strip_file, scene.transition_strip_file)
+        if strip_file is not None
+    }
+    decoration_files = {
+        scene.decoration_file
         for scene in SCENES
     } | {
-        scene.fill_tile_file
+        scene.tree_file
         for scene in SCENES
     }
-
-    # v0.1.0 只保留執行時會載入的角色圖與場景 tile，避免舊占位素材被重新產生。
     return (asset_dir / "pet_walk.png",) + tuple(
-        asset_dir / tile_file for tile_file in sorted(tile_files)
+        asset_dir / asset_file for asset_file in sorted(strip_files | decoration_files)
     )

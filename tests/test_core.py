@@ -2,10 +2,11 @@
 
 import unittest
 
+from desktop_pet.assets import required_asset_paths
 from desktop_pet.pet import PetState
 from desktop_pet.pomodoro import PomodoroMode, PomodoroTimer
-from desktop_pet.scenes import SceneCycle
-from desktop_pet.settings import PET_SPEED_PX_PER_SEC
+from desktop_pet.scenes import SCENES, SceneCycle
+from desktop_pet.settings import ASSET_DIR, PET_SPEED_PX_PER_SEC
 from desktop_pet.taskbar import fallback_taskbar_info
 from desktop_pet.weather import WeatherParticles
 
@@ -107,6 +108,111 @@ class SceneCycleTests(unittest.TestCase):
         self.assertIsNone(cycle.previous_scene)
         self.assertEqual(cycle.transition_progress, 1.0)
 
+    def test_scene_weather_matches_biome_effects(self):
+        """地域應直接決定輕量粒子效果。"""
+        weather_by_scene = {
+            scene.key: scene.weather_options
+            for scene in SCENES
+        }
+
+        self.assertEqual(weather_by_scene["grassland"], ("rain",))
+        self.assertEqual(weather_by_scene["desert"], ("sunny",))
+        self.assertEqual(weather_by_scene["snowfield"], ("snow",))
+        self.assertEqual(weather_by_scene["rainforest"], ("heavy_rain",))
+
+    def test_scene_decorations_match_biomes(self):
+        """每個地域應使用自己的裝飾與樹木 spritesheet。"""
+        decoration_files = {
+            scene.key: (scene.decoration_file, scene.tree_file)
+            for scene in SCENES
+        }
+
+        self.assertEqual(
+            decoration_files,
+            {
+                "grassland": (
+                    "decorations/grassland_decorations.png",
+                    "decorations/grassland_trees.png",
+                ),
+                "desert": (
+                    "decorations/desert_decorations.png",
+                    "decorations/desert_trees.png",
+                ),
+                "snowfield": (
+                    "decorations/snowfield_decorations.png",
+                    "decorations/snowfield_trees.png",
+                ),
+                "rainforest": (
+                    "decorations/rainforest_decorations.png",
+                    "decorations/rainforest_trees.png",
+                ),
+            },
+        )
+
+    def test_scene_transition_strips_match_cycle_order(self):
+        """場景循環應優先使用對應的 A_to_B 過渡 strip。"""
+        transition_files = {
+            scene.key: scene.transition_strip_file
+            for scene in SCENES
+        }
+
+        self.assertEqual(
+            transition_files,
+            {
+                "grassland": "strips/grassland_to_desert.png",
+                "desert": "strips/desert_to_snowfield.png",
+                "snowfield": "strips/snowfield_to_rainforest.png",
+                "rainforest": "strips/rainforest_to_grassland.png",
+            },
+        )
+
+
+class AssetTests(unittest.TestCase):
+    """確認場景啟動素材清單使用 strip 而非舊 tile。"""
+
+    def test_required_scene_assets_use_strips(self):
+        """場景素材應只包含地域 strip，且不再依賴 tile。"""
+        asset_paths = required_asset_paths()
+        scene_assets = {
+            path.relative_to(ASSET_DIR).as_posix()
+            for path in asset_paths
+            if "strips" in path.parts
+        }
+
+        self.assertEqual(
+            scene_assets,
+            {
+                "strips/desert.png",
+                "strips/desert_to_snowfield.png",
+                "strips/grassland.png",
+                "strips/grassland_to_desert.png",
+                "strips/rainforest.png",
+                "strips/rainforest_to_grassland.png",
+                "strips/snowfield.png",
+                "strips/snowfield_to_rainforest.png",
+            },
+        )
+        decoration_assets = {
+            path.relative_to(ASSET_DIR).as_posix()
+            for path in asset_paths
+            if "decorations" in path.parts
+        }
+
+        self.assertEqual(
+            decoration_assets,
+            {
+                "decorations/desert_decorations.png",
+                "decorations/desert_trees.png",
+                "decorations/grassland_decorations.png",
+                "decorations/grassland_trees.png",
+                "decorations/rainforest_decorations.png",
+                "decorations/rainforest_trees.png",
+                "decorations/snowfield_decorations.png",
+                "decorations/snowfield_trees.png",
+            },
+        )
+        self.assertFalse(any("tiles" in path.parts for path in asset_paths))
+
 
 class WeatherTests(unittest.TestCase):
     """測試天氣粒子數量與切換行為。"""
@@ -122,6 +228,20 @@ class WeatherTests(unittest.TestCase):
         weather.set_weather("sunny")
         weather.tick(0.016)
         self.assertEqual(len(weather.particles), 0)
+
+    def test_rainforest_rain_is_denser_than_grassland_rain(self):
+        """雨林使用較密集但仍輕量的雨粒子。"""
+        weather = WeatherParticles(width=200, height=100)
+
+        weather.set_weather("rain")
+        weather.tick(0.016)
+        grassland_count = len(weather.particles)
+
+        weather.set_weather("heavy_rain")
+        weather.tick(0.016)
+
+        self.assertEqual(grassland_count, 90)
+        self.assertEqual(len(weather.particles), 130)
 
 
 class TaskbarTests(unittest.TestCase):

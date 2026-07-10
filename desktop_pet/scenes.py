@@ -11,8 +11,10 @@ class Scene:
 
     key: str
     display_name: str
-    surface_tile_file: str
-    fill_tile_file: str
+    strip_file: str
+    transition_strip_file: str | None
+    decoration_file: str
+    tree_file: str
     weather_options: tuple[str, ...]
     pomodoro_color: str
 
@@ -22,34 +24,42 @@ SCENES: tuple[Scene, ...] = (
     Scene(
         "grassland",
         "Grassland",
-        "tiles/edge_grass_dirt_bottom.png",
-        "tiles/dirt.png",
-        ("sunny", "rain"),
+        "strips/grassland.png",
+        "strips/grassland_to_desert.png",
+        "decorations/grassland_decorations.png",
+        "decorations/grassland_trees.png",
+        ("rain",),
         "#3f8f4f",
     ),
     Scene(
         "desert",
         "Desert",
-        "tiles/dirt.png",
-        "tiles/dirt.png",
+        "strips/desert.png",
+        "strips/desert_to_snowfield.png",
+        "decorations/desert_decorations.png",
+        "decorations/desert_trees.png",
         ("sunny",),
         "#b8792a",
     ),
     Scene(
-        "rainforest",
-        "Rainforest",
-        "tiles/edge_grass_dirt_bottom.png",
-        "tiles/dirt.png",
-        ("rain", "sunny"),
-        "#27705a",
-    ),
-    Scene(
         "snowfield",
         "Snowfield",
-        "tiles/edge_dirt_stone_bottom.png",
-        "tiles/stone.png",
-        ("snow", "sunny"),
+        "strips/snowfield.png",
+        "strips/snowfield_to_rainforest.png",
+        "decorations/snowfield_decorations.png",
+        "decorations/snowfield_trees.png",
+        ("snow",),
         "#5f8fac",
+    ),
+    Scene(
+        "rainforest",
+        "Rainforest",
+        "strips/rainforest.png",
+        "strips/rainforest_to_grassland.png",
+        "decorations/rainforest_decorations.png",
+        "decorations/rainforest_trees.png",
+        ("heavy_rain",),
+        "#27705a",
     ),
 )
 
